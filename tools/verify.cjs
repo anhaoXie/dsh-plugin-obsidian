@@ -25,6 +25,7 @@ const SUITES = [
   'test-vault.cjs',
   'test-tools.cjs',
   'test-api.cjs',
+  'test-chat.cjs',
   'check-client.cjs',
   'harness-host.cjs',
 ]

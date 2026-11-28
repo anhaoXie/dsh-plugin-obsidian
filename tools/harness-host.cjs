@@ -105,6 +105,20 @@ function makeCtx(record) {
       }
       return callback(ctx)
     },
+    // ── 面板对话用的两个可选服务（真实 DSH 里来自 llm / agent-default-model 插件）──
+    llm: {
+      async *stream(request) {
+        record.chatRequests.push(request)
+        yield { type: 'text-delta', index: 0, text: '你好，' }
+        yield { type: 'text-delta', index: 0, text: '这是测试回复。' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    },
+    agentDefaultModel: {
+      currentSelection() {
+        return { provider: 'deepseek-account', model: 'deepseek-flash' }
+      },
+    },
   }
   return ctx
 }
@@ -119,7 +133,7 @@ async function main() {
   const root = mkdtempSync(join(tmpdir(), 'dsh-obsidian-harness-'))
   const vault = join(root, 'vault')
   writeFixture(vault)
-  const record = { routes: [], tools: {}, effects: [], injectCalls: [], disposers: [] }
+  const record = { routes: [], tools: {}, effects: [], injectCalls: [], disposers: [], chatRequests: [] }
 
   section('plugin entry contract')
   const mod = await import(pathToFileURL(join(REPO, 'lib', 'index.js')).href)
@@ -190,6 +204,25 @@ async function main() {
     let body = null
     try { body = await response.json() } catch { body = null }
     return { status: response.status, body }
+  }
+  const postSse = async (path, payload) => {
+    const response = await fetch(base + path, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'text/event-stream' },
+      body: JSON.stringify(payload),
+    })
+    const text = await response.text()
+    const events = []
+    for (const block of text.split('\n\n')) {
+      const lines = block.split('\n').filter((line) => line.startsWith('data:'))
+      if (lines.length === 0) continue
+      try {
+        events.push(JSON.parse(lines.map((line) => line.slice(5).trim()).join('\n')))
+      } catch {
+        /* 跳过无法解析的事件 */
+      }
+    }
+    return { status: response.status, contentType: response.headers.get('content-type'), text, events }
   }
 
   try {
@@ -287,6 +320,52 @@ async function main() {
     ok('unknown route -> 404', r.status === 404, JSON.stringify(r.body))
     r = await getJson(`${API}/note?path=${encodeURIComponent('nope.md')}`)
     ok('missing note -> 404 not-found', r.status === 404 && r.body.error.code === 'not-found', JSON.stringify(r.body))
+
+    // ── 面板内 AI 对话（经真实 llm 服务接线 + 真实 SSE 传输）─────────────
+    r = await getJson(`${API}/chat/info`)
+    ok('GET /chat/info -> 200 ready with default model', r.status === 200 && r.body.ok === true
+      && r.body.chat && r.body.chat.ready === true && r.body.chat.provider === 'deepseek-account'
+      && r.body.chat.model === 'deepseek-flash', JSON.stringify(r.body && r.body.chat))
+    ok('GET /chat/info reports vault note count', Boolean(r.body.chat && r.body.chat.vault && r.body.chat.vault.noteCount >= 5),
+      JSON.stringify(r.body && r.body.chat && r.body.chat.vault))
+
+    r = await getJson(`${API}/health`)
+    ok('GET /health exposes chat readiness', Boolean(r.body.chat && r.body.chat.ready === true
+      && r.body.chat.model === 'deepseek-flash'), JSON.stringify(r.body.chat))
+
+    let sse = await postSse(`${API}/chat`, {
+      messages: [{ role: 'user', content: '帮我看看首页结构' }],
+      context: { notePath: '首页.md', search: true, query: '导航' },
+    })
+    ok('POST /chat -> 200 text/event-stream', sse.status === 200 && /text\/event-stream/.test(String(sse.contentType)),
+      sse.status + ' ' + String(sse.contentType))
+    ok('POST /chat first event is meta with route', sse.events[0] && sse.events[0].type === 'meta'
+      && sse.events[0].provider === 'deepseek-account' && sse.events[0].model === 'deepseek-flash',
+      JSON.stringify(sse.events.slice(0, 2)))
+    ok('POST /chat streams deltas and done', sse.events.filter((event) => event.type === 'delta').length === 2
+      && sse.events.some((event) => event.type === 'done'), JSON.stringify(sse.events.map((event) => event.type)))
+    ok('POST /chat delta text assembles the reply',
+      sse.events.filter((event) => event.type === 'delta').map((event) => event.text).join('') === '你好，这是测试回复。',
+      JSON.stringify(sse.events.filter((event) => event.type === 'delta')))
+    ok('POST /chat meta reports vault context usage', Boolean(sse.events[0].context
+      && sse.events[0].context.noteCount === 1 && sse.events[0].context.searchHits >= 1),
+      JSON.stringify(sse.events[0] && sse.events[0].context))
+
+    const llmRequest = record.chatRequests[record.chatRequests.length - 1]
+    ok('chat request uses the resolved default route', Boolean(llmRequest
+      && llmRequest.provider === 'deepseek-account' && llmRequest.model === 'deepseek-flash'),
+      JSON.stringify(llmRequest && { provider: llmRequest.provider, model: llmRequest.model }))
+    ok('chat system prompt carries vault context + role', typeof llmRequest.system === 'string'
+      && llmRequest.system.includes('Obsidian 知识库助手') && llmRequest.system.includes('导航'),
+      String(llmRequest.system || '').slice(0, 160))
+    ok('chat request messages are identity-free RequestUserInput', Array.isArray(llmRequest.messages)
+      && llmRequest.messages.length === 1 && llmRequest.messages[0].role === 'user'
+      && llmRequest.messages[0].source === undefined, JSON.stringify(llmRequest.messages).slice(0, 200))
+
+    sse = await postSse(`${API}/chat`, { messages: [] })
+    ok('POST /chat with empty messages -> 400', sse.status === 400, sse.status + ' ' + sse.text.slice(0, 160))
+    sse = await postSse(`${API}/chat`, { messages: [{ role: 'assistant', content: 'x' }] })
+    ok('POST /chat with last assistant -> 400', sse.status === 400, sse.status + ' ' + sse.text.slice(0, 160))
   } finally {
     // tools execute against the same real plugin instance
     section('agent tools execute through the registered definitions')

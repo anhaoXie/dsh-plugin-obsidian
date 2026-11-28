@@ -271,6 +271,133 @@ async function main() {
     writeFileSync(screenshotPath, Buffer.from(shot.data, 'base64'))
     ok('screenshot saved', true)
     console.log(`screenshot: ${screenshotPath}`)
+
+    /* ── 面板内 AI 对话（真实模型）──────────────────────────────── */
+    console.log('\n--- AI chat panel (real model) ---')
+    const chatInfo = await cdp.evaluate(`fetch('/dsh-obsidian/api/chat/info').then((r) => r.json())`)
+    const chatRoute = chatInfo && chatInfo.chat ? chatInfo.chat : null
+    ok('page-context /chat/info reports a ready model', Boolean(chatInfo && chatInfo.ok === true && chatRoute && chatRoute.ready === true),
+      JSON.stringify(chatRoute && { ready: chatRoute.ready, provider: chatRoute.provider, model: chatRoute.model, reason: chatRoute.reason }))
+
+    if (chatRoute && chatRoute.ready === true) {
+      // Mid-session the first-run preview notice can reappear; dismiss it before capturing chat UI.
+      await cdp.evaluate(`(() => {
+        const buttons = [...document.querySelectorAll('button')];
+        const target = buttons.find((b) => ['Continue', '继续'].includes((b.textContent || '').trim()));
+        if (target) { target.click(); return true }
+        return false;
+      })()`)
+      await sleep(500)
+      const openedChat = await cdp.evaluate(`(() => {
+        const btn = document.querySelector('[data-obsidian-action="pane-chat"]');
+        if (!btn) return false;
+        btn.click();
+        return true;
+      })()`)
+      ok('opened the in-panel AI chat', openedChat === true)
+      await sleep(1200)
+      const chatUi = await cdp.evaluate(`(() => {
+        const root = document.querySelector('[data-obsidian-chat]');
+        if (!root) return null;
+        return {
+          model: (root.querySelector('[data-obsidian-chat-model]') || {}).textContent || '',
+          text: (root.innerText || '').slice(0, 400),
+          unavailable: Boolean(root.querySelector('[data-obsidian-chat-unavailable]')),
+          input: Boolean(root.querySelector('[data-obsidian-chat-input]')),
+        };
+      })()`)
+      ok('chat panel renders with model name and input', Boolean(chatUi && chatUi.model && chatUi.input && !chatUi.unavailable),
+        JSON.stringify(chatUi && { model: chatUi.model, input: chatUi.input, unavailable: chatUi.unavailable }))
+      ok('chat panel shows the assistant role text', Boolean(chatUi && /AI 助手/.test(chatUi.text)), JSON.stringify(chatUi && chatUi.text.slice(0, 120)))
+
+      const question = '用一句话总结这个知识库里有哪几类笔记。'
+      const typed = await cdp.evaluate(`(() => {
+        const root = document.querySelector('[data-obsidian-chat]');
+        if (!root) return false;
+        const input = root.querySelector('[data-obsidian-chat-input]');
+        if (!input) return false;
+        const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+        setter.call(input, ${JSON.stringify(question)});
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        return true;
+      })()`)
+      ok('typed a question into the chat input', typed === true)
+      await sleep(600)
+      const sent = await cdp.evaluate(`(() => {
+        const root = document.querySelector('[data-obsidian-chat]');
+        if (!root) return false;
+        const btn = root.querySelector('[data-obsidian-action="chat-send"]');
+        if (!btn) return false;
+        btn.click();
+        return true;
+      })()`)
+      ok('clicked send in the chat', sent === true)
+
+      let answer = null
+      const answerDeadline = Date.now() + 120000
+      while (Date.now() < answerDeadline) {
+        answer = await cdp.evaluate(`(() => {
+          const root = document.querySelector('[data-obsidian-chat]');
+          if (!root) return null;
+          const nodes = [...root.querySelectorAll('[data-obsidian-chat-role="assistant"]')];
+          const last = nodes[nodes.length - 1];
+          const errNode = root.querySelector('[data-obsidian-chat-error]');
+          return {
+            text: last ? (last.innerText || '').trim() : '',
+            streaming: Boolean(root.querySelector('[data-obsidian-chat-streaming="1"]')),
+            error: errNode ? (errNode.innerText || '').trim() : '',
+          };
+        })()`)
+        if (answer && answer.error) break
+        if (answer && answer.text.length > 8 && !answer.streaming) break
+        await sleep(1500)
+      }
+      ok('real model streamed an answer into the panel', Boolean(answer && answer.text && answer.text.length > 8),
+        JSON.stringify(answer && { text: answer.text.slice(0, 240), error: answer.error, streaming: answer.streaming }))
+      if (answer && answer.error) ok('chat error is empty after a successful reply', answer.error.length === 0, answer.error)
+
+      if (answer && answer.text && answer.text.length > 8) {
+        const clickedSave = await cdp.evaluate(`(() => {
+          const root = document.querySelector('[data-obsidian-chat]');
+          if (!root) return false;
+          const btn = root.querySelector('[data-obsidian-action="chat-save"]');
+          if (!btn) return false;
+          btn.click();
+          return true;
+        })()`)
+        ok('clicked save-as-note on the AI reply', clickedSave === true)
+        await sleep(2500)
+        const savedState = await cdp.evaluate(`(() => {
+          const root = document.querySelector('[data-obsidian-chat]');
+          if (!root) return null;
+          const label = root.querySelector('[data-obsidian-chat-saved]');
+          const errNode = root.querySelector('[data-obsidian-chat-error]');
+          return {
+            label: label ? (label.innerText || '').trim() : '',
+            error: errNode ? (errNode.innerText || '').trim() : '',
+          };
+        })()`)
+        ok('chat reports the reply saved as a note', Boolean(savedState && /已保存为/.test(savedState.label)), JSON.stringify(savedState))
+
+        const savedNote = await cdp.evaluate(`(async () => {
+          const tree = await fetch('/dsh-obsidian/api/tree?dir=' + encodeURIComponent('00-收件箱') + '&depth=2').then((r) => r.json());
+          const notes = ((tree && tree.entries) || []).filter((entry) => entry.type === 'note' && /AI整理-/.test(entry.path));
+          if (notes.length === 0) return { found: false };
+          const last = notes[notes.length - 1];
+          const note = await fetch('/dsh-obsidian/api/note?path=' + encodeURIComponent(last.path)).then((r) => r.json());
+          return { found: true, path: last.path, content: note && note.note ? String(note.note.content || '').slice(0, 600) : '' };
+        })()`)
+        ok('saved AI note exists in the vault with the reply content',
+          Boolean(savedNote && savedNote.found === true && savedNote.content.length > 30 && /AI 整理/.test(savedNote.content)),
+          JSON.stringify(savedNote && { path: savedNote.path, len: String(savedNote.content || '').length }))
+      }
+
+      const chatShotPath = screenshotPath.replace(/\.png$/i, '') + '-chat.png'
+      const chatShot = await cdp.send('Page.captureScreenshot', { format: 'png' })
+      writeFileSync(chatShotPath, Buffer.from(chatShot.data, 'base64'))
+      ok('chat screenshot saved', true)
+      console.log(`chat screenshot: ${chatShotPath}`)
+    }
   } finally {
     if (cdp) cdp.close()
     try {

@@ -391,10 +391,34 @@ function createFakeHost() {
 		return respond({ ok: false, error: { code, message } }, false, status);
 	}
 
+	/* SSE 响应：把 text 拆成两段返回，用来验证客户端跨 chunk 的事件缓冲。 */
+	function respondSse(text) {
+		const middle = Math.max(1, Math.floor(String(text).length / 2));
+		const chunks = [String(text).slice(0, middle), String(text).slice(middle)];
+		let index = 0;
+		return Promise.resolve({
+			ok: true,
+			status: 200,
+			body: {
+				getReader() {
+					return {
+						read() {
+							if (index < chunks.length) return Promise.resolve({ value: chunks[index++], done: false });
+							return Promise.resolve({ value: undefined, done: true });
+						}
+					};
+				}
+			},
+			json() { return Promise.reject(new Error('SSE 不是 JSON')); }
+		});
+	}
+
 	const host = {
 		vaultPath: 'C:\\Fake\\Obsidian Vault',
 		failMode: 'ok', /* 'ok' | 'reject' | 'http-503' */
 		statusAvailable: true,
+		chatReady: true,
+		chatRequests: [],
 		requests: [],
 		fetch(url, options) {
 			const method = options && typeof options.method === 'string' ? options.method.toUpperCase() : 'GET';
@@ -567,6 +591,41 @@ function createFakeHost() {
 					result: { path: relPath, uri: 'obsidian://open?vault=Obsidian%20Vault&file=' + encodeURIComponent(relPath.replace(/\.md$/i, '')), opened: true }
 				}, true, 200);
 			}
+			if (method === 'GET' && route === '/chat/info') {
+				if (!host.chatReady) {
+					return respond({
+						ok: true,
+						chat: { ready: false, llm: true, provider: null, model: null, reason: '模拟：没有可用模型（未配置默认模型）', vault: { available: true, noteCount: notes.size, vaultPath: host.vaultPath } }
+					}, true, 200);
+				}
+				return respond({
+					ok: true,
+					chat: {
+						ready: true,
+						llm: true,
+						provider: 'deepseek-account',
+						model: 'deepseek-flash',
+						reason: '',
+						routeSource: 'default',
+						vault: { available: true, noteCount: notes.size, vaultPath: host.vaultPath },
+						limits: { maxMessages: 30, maxMessageChars: 8000, maxContextNotes: 5, maxContextChars: 6000, maxOutputTokens: null }
+					}
+				}, true, 200);
+			}
+			if (method === 'POST' && route === '/chat') {
+				if (!host.chatReady) return fail('chat-unavailable', '模拟：对话服务不可用', 503);
+				const payload = body || {};
+				host.chatRequests.push(payload);
+				const messages = Array.isArray(payload.messages) ? payload.messages : [];
+				const lastUser = messages.length ? String((messages[messages.length - 1] && messages[messages.length - 1].content) || '') : '';
+				const events = [
+					{ type: 'meta', provider: 'deepseek-account', model: 'deepseek-flash', context: { noteCount: 1, searchHits: 2, chars: 128 } },
+					{ type: 'delta', text: '收到：' + lastUser.slice(0, 20) + '；' },
+					{ type: 'delta', text: '这是测试回复。' },
+					{ type: 'done', reason: 'stop' }
+				];
+				return respondSse(events.map((event) => 'data: ' + JSON.stringify(event) + '\n\n').join(''));
+			}
 			return fail('not-found', '未知路由：' + method + ' ' + route, 404);
 		}
 	};
@@ -707,6 +766,18 @@ async function main() {
 	check('静态：API 前缀唯一且固定为 /dsh-obsidian/api', () => {
 		assert.ok(source.includes("const API_BASE = '/dsh-obsidian/api';"), '缺少 API_BASE 常量');
 		assert.equal((source.match(/['"]\/dsh-obsidian\/api['"]/g) || []).length, 1, 'API 前缀应只定义一次');
+	});
+	check('静态：对话相关 data-obsidian-* 属性出现在源码中', () => {
+		const required = [
+			'data-obsidian-chat', 'data-obsidian-chat-input', 'data-obsidian-chat-messages',
+			'data-obsidian-chat-model', 'data-obsidian-chat-unavailable', 'data-obsidian-chat-error',
+			'data-obsidian-chat-role', 'data-obsidian-chat-streaming'
+		];
+		for (const name of required) assert.ok(source.includes(name), '源码缺少属性 ' + name);
+	});
+	check('静态：对话走 /chat 且只通过 API_BASE 拼接', () => {
+		assert.ok(source.includes("'/chat'") || source.includes('"/chat"'), '缺少 /chat 端点引用');
+		assert.ok(source.includes("'/chat/info'") || source.includes('"/chat/info"'), '缺少 /chat/info 引用');
 	});
 
 	/* ── B. 模块契约 ─────────────────────────────────────────────── */
@@ -1100,6 +1171,107 @@ async function main() {
 		assert.equal(posts[posts.length - 1].body.path, dailyPath);
 		const messages = propNodes(openTree, 'data-obsidian-message');
 		assert.ok(messages.some((node) => textContent(node).includes('已在 Obsidian 中打开')), '应提示已打开');
+	});
+
+	/* ── D2. 面板内 AI 对话（ChatPanel）─────────────────────────── */
+	let chatTree;
+	await checkAsync('chat：顶栏「AI 助手」切到对话框并读取 /chat/info', async () => {
+		const toggle = buttonByAction(openTree, 'pane-chat');
+		assert.ok(toggle, '顶栏缺少 data-obsidian-action="pane-chat" 按钮');
+		assert.equal(typeof toggle.props.onClick, 'function');
+		click(toggle);
+		chatTree = await runtime.settle();
+		trees.push(chatTree);
+		const pane = propNodes(chatTree, 'data-obsidian-pane', 'chat')[0];
+		assert.ok(pane, '切换后应出现 data-obsidian-pane="chat"');
+		const chat = propNodes(chatTree, 'data-obsidian-chat')[0];
+		assert.ok(chat, '缺少对话面板 data-obsidian-chat');
+		const model = propNodes(chatTree, 'data-obsidian-chat-model')[0];
+		assert.ok(model, '缺少模型名展示');
+		assert.ok(textContent(model).includes('deepseek-flash'), '模型名应来自 /chat/info，实际：' + textContent(model));
+		assert.ok(propNodes(chatTree, 'data-obsidian-chat-messages').length === 1, '缺少消息列表');
+		assert.ok(propNodes(chatTree, 'data-obsidian-chat-input').length === 1, '缺少对话输入框');
+		assert.ok(buttonByAction(chatTree, 'chat-toggle-note'), '缺少「附当前笔记」开关');
+		assert.ok(buttonByAction(chatTree, 'chat-toggle-search'), '缺少「检索知识库」开关');
+		assert.ok(buttonByAction(chatTree, 'chat-send'), '缺少发送按钮');
+		assert.ok(buttonByAction(chatTree, 'chat-clear'), '缺少清空按钮');
+		const infos = host.requests.filter((request) => request.pathname === API_PREFIX + '/chat/info');
+		assert.ok(infos.length >= 1, '切到对话时应 GET /chat/info');
+	});
+
+	let chatAfterSendTree;
+	await checkAsync('chat：发送问题 → POST /chat，流式渲染助手回复', async () => {
+		const input = propNodes(chatTree, 'data-obsidian-chat-input')[0];
+		assert.equal(input.tag, 'textarea');
+		change(input, '测试对话');
+		const typedTree = await runtime.settle();
+		const send = buttonByAction(typedTree, 'chat-send');
+		assert.ok(send, '输入后应能点发送');
+		click(send);
+		chatAfterSendTree = await runtime.settle();
+		trees.push(chatAfterSendTree);
+		const posts = host.requests.filter((request) => request.method === 'POST' && request.pathname === API_PREFIX + '/chat');
+		assert.equal(posts.length, 1, '应发出一次 POST /chat');
+		const body = posts[0].body;
+		assert.ok(Array.isArray(body.messages) && body.messages.length === 1, 'messages 应只含本轮用户消息');
+		assert.equal(body.messages[0].role, 'user');
+		assert.equal(body.messages[0].content, '测试对话');
+		assert.ok(body.context && body.context.search === true, '默认应启用知识库检索');
+		const userMessages = propNodes(chatAfterSendTree, 'data-obsidian-chat-role', 'user');
+		const assistantMessages = propNodes(chatAfterSendTree, 'data-obsidian-chat-role', 'assistant');
+		assert.equal(userMessages.length, 1, '应渲染一条用户消息');
+		assert.equal(assistantMessages.length, 1, '应渲染一条助手消息');
+		const assistantText = textContent(assistantMessages[0]);
+		assert.ok(assistantText.includes('这是测试回复'), '应渲染流式回复，实际：' + assistantText);
+		assert.ok(assistantText.includes('收到：测试对话'), '应包含两段 delta 拼接结果，实际：' + assistantText);
+		assert.equal(propNodes(chatAfterSendTree, 'data-obsidian-chat-streaming', '1').length, 0, '回复完成后不应停留 streaming 态');
+		const messagesInput = propNodes(chatAfterSendTree, 'data-obsidian-chat-input')[0];
+		assert.equal(messagesInput.props.value, '', '发送后输入框应清空');
+	});
+
+	let chatSavedTree;
+	await checkAsync('chat：把回复保存为笔记（POST /note create → 00-收件箱/AI整理-*.md）', async () => {
+		const saveButtons = propNodes(chatAfterSendTree, 'data-obsidian-action', 'chat-save');
+		assert.ok(saveButtons.length >= 1, '助手消息缺少「保存为笔记」');
+		click(saveButtons[0]);
+		chatSavedTree = await runtime.settle();
+		trees.push(chatSavedTree);
+		const posts = host.requests.filter((request) => request.method === 'POST' && request.pathname === API_PREFIX + '/note');
+		const created = posts.filter((request) => request.body && request.body.mode === 'create'
+			&& String(request.body.path || '').startsWith('00-收件箱/AI整理-'));
+		assert.ok(created.length >= 1, '应 POST /note create 到 00-收件箱/AI整理-*.md');
+		const createdPath = created[created.length - 1].body.path;
+		assert.ok(fake.notes.has(createdPath), '宿主侧应创建 AI 整理笔记文件，实际：' + createdPath);
+		assert.ok(String(created[created.length - 1].body.content).includes('这是测试回复'), '保存内容应包含助手回复');
+		const savedLabel = propNodes(chatSavedTree, 'data-obsidian-chat-saved')[0];
+		assert.ok(savedLabel, '保存后应显示已保存状态');
+	});
+
+	await checkAsync('chat：切回「笔记」恢复笔记查看器', async () => {
+		const back = buttonByAction(chatSavedTree, 'pane-note');
+		assert.ok(back, '对话态缺少返回「笔记」按钮');
+		click(back);
+		const backTree = await runtime.settle();
+		trees.push(backTree);
+		assert.ok(propNodes(backTree, 'data-obsidian-note').length >= 1, '切回后应恢复笔记查看器');
+		assert.equal(propNodes(backTree, 'data-obsidian-chat').length, 0, '切回后不应残留对话面板');
+	});
+
+	await checkAsync('chat：模型不可用时显示原因而不是白屏', async () => {
+		host.chatReady = false;
+		const runtimeUnavailableChat = createRuntime(reactApi);
+		let tree = runtimeUnavailableChat.mount(pageComponent);
+		tree = await runtimeUnavailableChat.settle();
+		const toggle = buttonByAction(tree, 'pane-chat');
+		assert.ok(toggle, '模型不可用不影响切换到对话面板');
+		click(toggle);
+		tree = await runtimeUnavailableChat.settle();
+		trees.push(tree);
+		const notice = propNodes(tree, 'data-obsidian-chat-unavailable')[0];
+		assert.ok(notice, '不可用时缺少 data-obsidian-chat-unavailable');
+		const noticeText = textContent(notice);
+		assert.ok(noticeText.includes('没有可用模型') || noticeText.includes('不可用'), '应说明不可用原因，实际：' + noticeText);
+		host.chatReady = true;
 	});
 
 	/* ── E. 数据属性 / 无白屏 / 网络纪律 / 未捕获异常 ────────────── */

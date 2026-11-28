@@ -1,6 +1,6 @@
 # dsh-plugin-obsidian
 
-**把 Obsidian 仓库直接接进 DeepSeek Harness**：agent 可以用 10 个 `obsidian_*` 工具**直接添加和管理**笔记，DSH 侧栏里多出一个 **Obsidian 面板**可以浏览 / 搜索 / 新建 / 编辑 / 追加 / 移到回收站 / 打开今日日记 / 在 Obsidian 中打开。
+**把 Obsidian 仓库直接接进 DeepSeek Harness**：agent 可以用 10 个 `obsidian_*` 工具**直接添加和管理**笔记，DSH 侧栏里多出一个 **Obsidian 面板**可以浏览 / 搜索 / 新建 / 编辑 / 追加 / 移到回收站 / 打开今日日记 / 在 Obsidian 中打开；面板里还带一个**接当前 DSH 默认模型的 AI 对话框**，可以直接就着当前笔记和知识库检索做总结、整理、标签/双链建议，并把回复一键存成笔记或追加进当前笔记。
 
 不依赖任何 Obsidian 社区插件（本仓库甚至没有安装社区插件），直接读写 vault 里的 Markdown 文件；Obsidian 自己会热更新外部改动。
 
@@ -14,13 +14,14 @@
 
 - 在 DSH 对话里说一句「**把刚才的结论记成一篇原子笔记，放到 01-笔记，打上 #方法 标签**」，agent 直接写进去；
 - 或者点侧栏 **Obsidian**，在面板里浏览、搜索、编辑、新建，改完保存；
+- 面板顶部切到 **AI 助手**，直接问「总结一下这篇笔记」「给这篇补标签和双链」「知识库里有哪些分类」，模型会带着当前笔记 + 自动检索到的相关笔记回答，回复可以**保存为笔记**或**追加到当前笔记**；
 - 想对照原文就点「在 Obsidian 中打开」，用 `obsidian://` 把笔记拉起来。
 
 ---
 
 ## 安装
 
-**环境**：Windows + DeepSeek Harness 桌面版（实测 0.2.1-rc.5，插件零运行时依赖）。
+**环境**：Windows + DeepSeek Harness 桌面版（实测 0.2.2-rc.5，插件零运行时依赖）。
 
 **一键方式**：双击 `install.cmd`（内部优先 pwsh 7，没有就用 Windows PowerShell 5.1，两者都测过）。
 
@@ -97,13 +98,35 @@ uninstall.ps1 -RemoveNodeModules               # 连 node_modules 里的链接�
 
 所有失败都会显示为可读错误 + 重试，不会白屏。
 
-### 3. HTTP API（脚本/外部）
+### 3. 面板内 AI 对话（人侧，接 DSH 的 llm 服务）
+
+顶栏点 **AI 助手**（切回「笔记」按钮即返回浏览）。对话框直接调用 DSH 里配置的模型，不额外配 Key：
+
+- **上下文自动拼装**：当前选中的笔记（截断到预算）+ 知识库目录概览（文件夹/笔记标题）+ 按问题自动检索到的相关笔记（口语化问题会退化成关键词 n-gram 再搜，命中不了就靠目录上下文）；
+- **两个开关**：「附当前笔记」「检索知识库」，默认都开；
+- **快捷指令**：总结当前笔记 / 整理建议 / 补标签与双链 / 找相关笔记 / 生成索引；
+- **流式输出**：逐字显示，可`停止`；失败显示可读错误；
+- **落地**：助手回复下方 `保存为笔记`（新建到 `00-收件箱/AI整理-<时间戳>.md`）或 `追加到当前笔记`（带时间小标题）；保存后树和查看器自动刷新。
+
+模型路由：插件配置的 `chatProvider`/`chatModel` 优先；没配就用 DSH 当前的 **agent 默认模型**（`ctx.agentDefaultModel.currentSelection()`）。可选配置：
+
+| 配置项 | 作用 |
+|---|---|
+| `chatProvider` / `chatModel` | 显式指定模型路由（覆盖默认模型） |
+| `chatReasoningEffort` | 推理档位（透传给模型适配器） |
+| `chatMaxTokens` / `chatTemperature` | 输出上限 / 温度 |
+| `chatContextNotes` / `chatContextChars` | 检索最多带几篇（默认 5，0–8）/ 当前笔记最多带多少字符（默认 6000） |
+
+对话走 `POST /dsh-obsidian/api/chat`（SSE），服务不可用（没有 `llm` 服务 / 没有模型）时对话框显示具体原因，不会白屏。
+
+### 4. HTTP API（脚本/外部）
 
 面板用的是同一套接口（同源校验，`/dsh-obsidian/api/*`）：
-`health`、`status`、`tree`、`note`(GET/POST)、`search`、`manage`、`daily`、`tags`、`links`、`open`。
-`GET /dsh-obsidian/api/health` 会如实报告 `toolsRegistered`（宿主工具服务里真正注册成功的工具名），这是「插件真的挂上了」的自检口。
+`health`、`status`、`tree`、`note`(GET/POST)、`search`、`manage`、`daily`、`tags`、`links`、`open`、
+`chat/info`(GET)、`chat`(POST, `text/event-stream`)。
+`GET /dsh-obsidian/api/health` 会如实报告 `toolsRegistered`（宿主工具服务里真正注册成功的工具名）与 `chat`（对话是否就绪、用的哪个模型），这是「插件真的挂上了」的自检口。
 
-### 4. 仓库位置
+### 5. 仓库位置
 
 优先级：**profile 行 config 的 `vaultPath`** > 环境变量 **`DSH_OBSIDIAN_VAULT`** > 自动发现
 （读 `%APPDATA%\obsidian\obsidian.json`，取 `open: true` 的仓库）。
@@ -124,7 +147,7 @@ uninstall.ps1 -RemoveNodeModules               # 连 node_modules 里的链接�
 
 ## 验证记录
 
-不是「我觉得能跑」，是实际执行过的。全部在 Windows 10/11、Node v24.21.0、DSH 0.2.1-rc.5 上跑：
+不是「我觉得能跑」，是实际执行过的。全部在 Windows 10/11、Node v24.21.0、DSH 0.2.2-rc.5 上跑：
 
 ### 离线回归（一条命令）
 
@@ -137,9 +160,10 @@ node tools/verify.cjs
 | `test-vault.cjs`（vault 引擎） | 28 passed, 0 failed |
 | `test-tools.cjs`（10 个工具定义） | 19 passed, 0 failed |
 | `test-api.cjs`（路由/同源/错误码） | 15 passed, 0 failed |
-| `check-client.cjs`（浏览器半区契约 + 三态渲染 + 交互 + 非空洞变异） | 45 passed, 0 failed |
-| `harness-host.cjs`（真 `apply()` + 真 HTTP server + 真工具执行 + 同源围栏） | 91 passed, 0 failed |
-| **合计** | **RESULT: PASS（5 suites, ~3s）** |
+| `test-chat.cjs`（对话：上下文拼装 / 路由 / SSE / 中止 / API 接线） | 26 passed, 0 failed |
+| `check-client.cjs`（浏览器半区契约 + 三态渲染 + 交互 + 对话面板） | 52 passed, 0 failed |
+| `harness-host.cjs`（真 `apply()` + 真 HTTP server + 真工具执行 + 真 SSE 对话） | 104 passed, 0 failed |
+| **合计** | **RESULT: PASS（6 suites, 244 checks, ~4s）** |
 
 ### 真实仓库只读冒烟
 
@@ -177,6 +201,16 @@ tools\verify-isolated.cmd
 
 > 副本演练里，profile 中**原有**的几个第三方插件因为和当前 DSH 运行时版本不匹配被跳过、`better-sidebar` 在 CLI 启动路径下 import 失败——这些与插件无关（同样的 profile 在 Electron 里由宿主自己的解析钩子提供依赖）；本次插件行始终正常激活。
 
+### 隔离实例真机验证：面板内 AI 对话（真实模型）
+
+在一次性 DSH_HOME（含真实凭据的临时副本）+ 真实 `deepseek-account` 路由上启动官方 web profile，用 CDP 驱动真实浏览器：
+
+- `GET /chat/info` → `ready:true`，provider = `deepseek-account`，model = `deepseek-flash`；
+- 点「AI 助手」→ 对话面板渲染（模型名、输入框、上下文开关、快捷指令、清空按钮）；
+- 输入「用一句话总结这个知识库里有哪几类笔记」→ **真实模型流式回答**，回答引用了目录 + 当前笔记，并如实说明哪些笔记没读到；
+- 点「保存为笔记」→ 面板提示「已保存为 00-收件箱/AI整理-*.md」→ 通过 API 读回该文件，内容包含回复正文；
+- 整轮 **30 passed / 0 failed**（截图 `verify-artifacts/obsidian-chat-live2-chat.png`）；结束后删除临时 DSH_HOME（含凭据副本），真实 `~/.dsh` 未改动。
+
 ### 真实安装
 
 `install.ps1` 已装进真实 desktop profile：
@@ -191,10 +225,10 @@ tools\verify-isolated.cmd
 ## 开发
 
 ```powershell
-node tools/verify.cjs                       # 离线全量回归（5 套件）
+node tools/verify.cjs                       # 离线全量回归（6 套件）
 node tools/smoke-real-vault.cjs             # 真实 vault 只读冒烟（前后哈希对比）
-node tools/harness-host.cjs                 # 集成：真 apply + 真 HTTP + 真工具执行
-node tools/gui-probe.cjs <tokenURL> [png]   # 真浏览器 CDP 探针（面板/交互/API/截图）
+node tools/harness-host.cjs                 # 集成：真 apply + 真 HTTP + 真工具执行 + 真 SSE 对话
+node tools/gui-probe.cjs <tokenURL> [png]   # 真浏览器 CDP 探针（面板/交互/API/对话/截图）
 tools\verify-isolated.cmd                   # 一次性 DSH_HOME 全链路真机验证（~41s）
 ```
 
@@ -203,9 +237,10 @@ tools\verify-isolated.cmd                   # 一次性 DSH_HOME 全链路真机
 ```
 lib/vault.js     纯 Node vault 引擎（零依赖）：路径安全、原子写、frontmatter、搜索、日记、标签、双链
 lib/tools.js     10 个 agent 工具定义（JSON Schema + 结构化 execute + render）
-lib/api.js       /dsh-obsidian/api/* 同源 JSON 路由
-lib/index.js     插件入口：register webServer 前缀路由 + ctx.inject(['tools']) 注册工具
-lib/client.js    浏览器面板（__ModuleLoader__ + React，仅用 slots 服务）
+lib/api.js       /dsh-obsidian/api/* 同源 JSON 路由（/chat 为 SSE）
+lib/chat.js      面板 AI 对话：路由解析、知识库上下文拼装、ctx.llm.stream → SSE
+lib/index.js     插件入口：register webServer 前缀路由 + ctx.inject(['tools']) 注册工具 + 注入 llm/agentDefaultModel
+lib/client.js    浏览器面板（__ModuleLoader__ + React，仅用 slots 服务；含 AI 对话视图）
 tools/*          离线测试与真机验证工具
 ```
 
@@ -233,7 +268,10 @@ tools/*          离线测试与真机验证工具
 - **frontmatter 只解析扁平结构**：标量、数组、`|`/`>` 块文本；嵌套映射保留原始文本，写入时不解析（未改动则原样保留）。
 - **删除进 vault 内 `.trash/`**（不是 Obsidian 的「系统回收站」选项）；要真删必须显式 `hard:true`。
 - `obsidian_open` 依赖系统注册的 `obsidian://` 协议；Obsidian 没装则返回 `opened:false` 并给提示。
-- **安装后需要刷新或重启 DSH** 才加载（宿主启动时组合客户端模块名单）。
+- **安装后需要刷新或重启 DSH** 才加载（宿主启动时组合客户端模块名单）；新增的 AI 对话同样需要重启 DSH 才会挂上新 host 代码。
+- **对话是「读 + 建议」而不是让模型直接改文件**：模型只拿到当前笔记/目录/检索片段，落地写入由「保存为笔记 / 追加到当前笔记」按钮触发，仍走 vault 引擎的路径沙箱、原子写与备份。
+- **对话上下文有预算**：检索最多 8 篇、整个上下文上限 18k 字符，超长笔记会被截断；命中不了检索时靠目录概览兜底，回答会更保守。
+- **对话消耗 DSH 账号的模型额度**；流式失败由 DSH `llm-retry` 处理，面板只负责显示错误与停止。
 - 只在 Windows 上验证过；vault 引擎与面板本身是跨平台 Node/浏览器代码，但 `obsidian_open` 的拉起逻辑是 Windows 实现。
 - 写入走文件系统，Obsidian 打开着会自己热更新；但**没有**用 Obsidian 的实时协同/命令 API（本 vault 没装社区插件，也不需要）。
 

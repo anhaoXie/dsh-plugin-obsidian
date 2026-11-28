@@ -1,4 +1,4 @@
-# dsh-plugin-obsidian — FROZEN INTERFACE SPEC (v1)
+# dsh-plugin-obsidian — FROZEN INTERFACE SPEC (v1.1)
 
 > Owner: Lead. Teammates: treat every signature/shape here as **frozen**. If something is
 > impossible in the environment, report it to the Lead instead of silently changing a shape.
@@ -230,7 +230,7 @@ export function createTools({ getVault, getConfig }) -> Array<ToolDef>
 ## 5. `lib/api.js` —— HTTP 路由
 
 ```js
-export function createApi(ctx, { getVault, getConfig }) -> { handle(req, res): Promise<void>, dispose(): void }
+export function createApi(ctx, { getVault, getConfig, getState, getChat, version }) -> { handle(req, res): Promise<void>, dispose(): void }
 ```
 `index.js` 用一次 `webServer.register({ kind: 'prefix', path: '/dsh-obsidian/api', handler })` 注册（前缀路由）。
 路由内部再分发。**必须**：
@@ -238,11 +238,12 @@ export function createApi(ctx, { getVault, getConfig }) -> { handle(req, res): P
 - JSON 响应统一 `{ ok: true, ...payload }` / `{ ok: false, error: { code, message } }`。
 - 请求体 JSON 解析上限 1 MiB；`content-type` 不校验但解析失败 → 400 `bad-request`。
 - 方法不符 → 405 `method-not-allowed`；未知路由 → 404 `not-found`。
-- VaultError code→HTTP：`invalid-path`/`outside-vault`/`too-large` 400，`not-found` 404，`exists` 409，`vault-unavailable` 503，其余 500。
+- VaultError code→HTTP：`invalid-path`/`outside-vault`/`too-large` 400，`not-found` 404，`exists` 409，`vault-unavailable` 503，`chat-unavailable` 503，其余 500。
+- `route.stream === true` 的路由（`POST /chat`）直接拿到 `(req,res)` 写 SSE；未发头前抛错仍走 JSON 错误映射，已发头则写一个 `data: {type:'error'}` 事件后 `end()`。
 
 | 方法/路径 | 请求 | 响应 |
 |---|---|---|
-| `GET /dsh-obsidian/api/health` | — | `{ok:true, vaultPath, toolsRegistered:[...names], version}` |
+| `GET /dsh-obsidian/api/health` | — | `{ok:true, vaultPath, toolsRegistered:[...names], chat:{ready,provider,model,reason}|null, version}` |
 | `GET .../status` | — | `status()` |
 | `GET .../tree?dir=&depth=&limit=` | query | `list()` |
 | `GET .../note?path=&maxBytes=` | query | `{ok:true, note:<read()>}` |
@@ -254,6 +255,13 @@ export function createApi(ctx, { getVault, getConfig }) -> { handle(req, res): P
 | `GET .../tags` | — | `tags()` |
 | `GET .../links?path=` | query | `links()` |
 | `POST .../open` | `{path}` | `{ok:true, result:<obsidian_open 的结构>}` |
+| `GET .../chat/info` | — | `{ok:true, chat:{ready,llm,provider,model,reasoningEffort,routeSource,reason,vault,limits}}` |
+| `POST .../chat` | `{messages:[{role:'user'|'assistant',content}], context:{notePath?,search?,query?}}` | **SSE**：`data: {type:'meta',provider,model,routeSource,context}` → `{type:'delta',text}`* → `{type:'usage'}`? → `{type:'done',reason}`；失败 `{type:'error',code,message}`；未就绪 503 JSON |
+
+对话的模型调用只经 `@deepseek-ai/dsh-llm` 的 `ctx.llm.stream({provider,model,system,messages,signal,...})`；
+路由优先 `config.chatProvider/chatModel`，否则 `ctx.agentDefaultModel.currentSelection()`。
+消息：user 用 `RequestUserInput`（无 id/source），assistant 用带 `{id, source:{kind:'model',provider,model}}` 的消息，system 走 `GenerateOptions.system`。
+上下文（system 提示的一部分）：知识库概览 + 目录概览 + 当前笔记（`chatContextChars` 截断）+ 检索结果（`keywordCandidates` 原文/分段/中文 n-gram 逐级回退，最多 `chatContextNotes` 篇），总字符上限 18k。
 
 `health.toolsRegistered` 由 `index.js` 在 `ctx.inject(['tools'])` 回调成功后写入注入的 state（`{ toolsRegistered: [] }`），api 每次读取。
 
@@ -271,11 +279,17 @@ export function createApi(ctx, { getVault, getConfig }) -> { handle(req, res): P
   「在 Obsidian 中打开」（POST /open）、「移回收站」（POST /manage trash，需二次确认）。
 - 「新建笔记」表单：路径（含目录）、标题（可选，自动 `# 标题`）、内容、标签（逗号分隔）。POST /note mode create。
 - 一切网络失败 → 显示可读错误 + 「重试」，**永不白屏、永不抛未捕获异常**。
+- **v1.1 增量：面板内 AI 对话**（顶栏 `AI 助手` ⇄ `笔记` 切换）
+  - `ChatPanel` 组件（`useState/useEffect/useRef`）：`GET /chat/info` 拿模型状态；`POST /chat` 用 `fetch` + `ReadableStream` 逐事件解析 SSE（`\n\n` 分帧、`data:` 行拼接 JSON）；发送时带上历史消息与 `context`（当前笔记路径 / 是否检索 / query）；支持「停止」「清空」。
+  - 上下文开关与快捷指令：附当前笔记 / 检索知识库 / 总结当前笔记 / 整理建议 / 补标签与双链 / 找相关笔记 / 生成索引。
+  - 助手回复可 `保存为笔记`（`POST /note mode=create` 到 `00-收件箱/AI整理-<时间戳>.md`）或 `追加到当前笔记`（`POST /note mode=append`），保存后刷新树/查看器。
+  - 必带数据属性（自动化验证用）：`data-obsidian-chat`、`data-obsidian-chat-input`、`data-obsidian-chat-messages`、`data-obsidian-chat-model`、`data-obsidian-chat-role="user|assistant"`、`data-obsidian-chat-streaming="1|0"`、`data-obsidian-chat-error`、`data-obsidian-chat-unavailable`、`data-obsidian-chat-saved`；
+    action 增量：`pane-chat`、`pane-note`、`chat-send`、`chat-stop`、`chat-clear`、`chat-save`、`chat-append`、`chat-quick`、`chat-toggle-note`、`chat-toggle-search`。
 - 必须带的数据属性（自动化验证用）：
   `data-obsidian-panel="root"`、`data-obsidian-state="loading|ready|error"`、`data-obsidian-vault`、
   `data-obsidian-tree`、`data-obsidian-note-path`、`data-obsidian-action="refresh|new|daily|save|append|open|trash|edit"`、
   `data-obsidian-note-item`、`data-obsidian-search`、`data-obsidian-error`。
-- 组件拆分：`ObsidianPage`（主）、`PanelIcon`、`NewNoteForm`、`NoteViewer`、`NoteEditor`、`Tree`。
+- 组件拆分：`ObsidianPage`（主）、`PanelIcon`、`NewNoteForm`、`NoteViewer`、`NoteEditor`、`Tree`、`ChatPanel`。
 - 状态管理：`useState`/`useEffect`/`useCallback`/`useRef`（只 require `react`）。**不要**用 `useSyncExternalStore` 等宿主可能没有的 API。
 - 写入成功后自动刷新当前笔记与树；错误显示在面板内。
 

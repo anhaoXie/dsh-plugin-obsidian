@@ -1,9 +1,9 @@
 {
   "name": "dsh-plugin-obsidian",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "Obsidian vault integration for DeepSeek Harness: agent tools, HTTP API and a browser panel to add and manage notes.",
+  "description": "Obsidian vault integration for DeepSeek Harness: agent tools, HTTP API, a browser panel, and an in-panel AI chat that reads and organizes vault notes.",
   "main": "lib/index.js",
   "exports": {
     ".": "./lib/index.js",
